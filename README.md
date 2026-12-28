@@ -5,7 +5,7 @@ Sends a Telegram message when the public calendar of the [Wiener Staatsoper](htt
 ## What it does
 
 - Checks today's performances every 5 to 15 minutes between 09:00 and 17:00 Vienna time.
-- Checks tomorrow's performances from 10:00, once a day. If a page can't be read clearly, it tries again an hour later.
+- Checks tomorrow's performances from 10:00 until each one has a clear answer, at most once an hour.
 - Lists the available seat categories with prices and links to the ticket shop.
 - Alerts once per performance, and again if it sells out and tickets come back.
 - Can notify several people, each through their own bot.
@@ -67,6 +67,17 @@ Run it every minute. The script decides by itself when a check is due:
 - **`Calendar check complete`**: everything is fine. No message means no tickets.
 - **`No confirmed priced inventory`**: the ticket button is active, but no seat with a price is listed.
 - **`Unrecognized calendar month or markup`**: the website has changed and `staatsoper_watcher.py` needs an update.
+
+## How it's built
+
+| File | Purpose |
+| --- | --- |
+| `staatsoper_watcher.py` | The whole watcher |
+| `run.sh` | Loads `.env` and starts it, for cron |
+| `Dockerfile`, `docker-compose.yml` | The same script in a one-minute loop |
+| `tests/` | Offline tests, no requests to the website |
+
+[DESIGN.md](DESIGN.md) explains the decisions behind it, such as why it reads the calendar instead of the ticket shop, how it avoids duplicate alerts, and what it does when a page is unclear.
 
 ## Tests
 

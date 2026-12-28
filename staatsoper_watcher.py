@@ -2,6 +2,10 @@
 
 Run once per minute; the script itself decides when a check is due (every 5-15 minutes,
 09:00-16:59 Vienna time). It reads public calendar pages only and never automates the ticket shop.
+
+Flow: main() takes a lock, tick() decides whether a check is due, poll() reads the calendar,
+inventory() interprets one performance, update_alert() sends what is new.
+The reasons behind the design are in DESIGN.md.
 """
 import fcntl
 import html
@@ -22,7 +26,7 @@ from bs4 import BeautifulSoup
 
 TZ = ZoneInfo("Europe/Vienna")
 SITE = "https://www.wiener-staatsoper.at"
-SHOP = "tickets.wiener-staatsoper.at"
+SHOP = "tickets.wiener-staatsoper.at"  # only linked to, never requested
 AGENT = "StaatsoperTicketWatcher"
 MONTHS = "januar februar maerz april mai juni juli august september oktober november dezember".split()
 STATE = Path(os.environ.get("STATE_FILE") or Path(__file__).with_name("state.json"))
@@ -44,14 +48,18 @@ TARGETS = recipients()
 
 
 def calendar_url(day):
+    """The calendar has one public page per month."""
     return f"{SITE}/kalender/{day.year}/{MONTHS[day.month - 1]}/"
 
 
 def text(tag):
+    """Visible text on one line, without the soft hyphens used in long titles."""
     return " ".join(tag.stripped_strings).replace("\xad", "").strip() if tag else ""
 
 
 class SourceError(Exception):
+    """The site did not give a usable answer. minimum = shortest pause in seconds before the next try."""
+
     def __init__(self, message, minimum=0):
         super().__init__(message)
         self.minimum = minimum
@@ -62,6 +70,7 @@ class NoSeats(SourceError):
 
 
 def calendar_events(body, day):
+    """Performances on one day. Anything unexpected raises, so a redesign is not mistaken for "no shows"."""
     soup = BeautifulSoup(body, "html.parser")
     canonical = soup.select_one('link[rel="canonical"]')
     dates = soup.select(".event-group .sticky-date[data-event]")
@@ -83,6 +92,7 @@ def calendar_events(body, day):
         if not title or not clock or not part:
             raise SourceError(f"Incomplete calendar entry {stamp['data-event']}")
         start = datetime.combine(day, datetime.strptime(clock[1], "%H:%M").time(), TZ)
+        # The path comes from the page, so only accept the expected shape before requesting it.
         path = part["hx-get"]
         if not re.fullmatch(r"/_ticket-infos/[\w./-]+\.html", path) or ".." in path:
             raise SourceError("Unexpected calendar status URL")
@@ -92,7 +102,11 @@ def calendar_events(body, day):
 
 
 def inventory(body, event_id):
-    """None = explicitly unavailable; unexpected markup is NOT a sold-out transition."""
+    """Return (shop link, categories with prices), or None if the page clearly says "no tickets".
+
+    Unclear pages raise instead. Treating them as sold out would clear the record of sent
+    alerts, and the next readable page would then trigger a duplicate alert.
+    """
     soup = BeautifulSoup(body, "html.parser")
     button = soup.select_one(".btn-row a.btn-primary")
     if not button:
@@ -125,6 +139,7 @@ def inventory(body, event_id):
 
 
 def retry_after(value, now):
+    """Retry-After in seconds; the header may hold a number or a date."""
     if not value:
         return 0
     if value.strip().isdecimal():
@@ -136,6 +151,7 @@ def retry_after(value, now):
 
 
 def get(session, url, now):
+    """Fetch one page. A refusal is respected with a long pause, never worked around."""
     r = session.get(url, timeout=(5, 20), allow_redirects=False)
     if r.status_code != 200 or r.headers.get("cf-mitigated") == "challenge":
         floor = {401: 86400, 403: 86400, 429: 3600}.get(r.status_code, 0)
@@ -147,12 +163,14 @@ def get(session, url, now):
 
 
 def save(state, path):
+    """Write to a temporary file first, so a crash cannot leave a half-written state."""
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
 
 
 def notify(name, message):
+    """True only if Telegram confirms the message. Errors are logged without the token."""
     token, chat = TARGETS[name]
     try:
         r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
@@ -167,6 +185,7 @@ def notify(name, message):
 
 
 def update_alert(event, result, state, persist, send):
+    """Alert each recipient once per performance; a sell-out resets this, so returned tickets alert again."""
     key = event["start"][:10] + ":" + event["id"]
     receipts = state["receipts"]
     if result is None:
@@ -182,12 +201,13 @@ def update_alert(event, result, state, persist, send):
     for name in TARGETS:
         if name not in delivered and send(name, message):
             delivered.append(name)
-            persist()
+            persist()  # right after each message, so a failure for one person repeats nothing for the others
             logging.info("Availability sent to recipient %s for %s", name, key)
     return all(name in delivered for name in TARGETS)
 
 
 def poll(now, state, persist, session, send):
+    """One check: today every time, tomorrow until each performance got a clear answer."""
     today = now.date()
     daykey = today.isoformat()
     if state.get("day") != daykey:
@@ -202,6 +222,7 @@ def poll(now, state, persist, session, send):
     policy.parse(state["robots"].splitlines())
 
     def public(url):
+        # A crawl delay or request rate would need a new schedule, so stop and let a human look.
         if not policy.can_fetch(AGENT, url) or policy.crawl_delay(AGENT) or policy.request_rate(AGENT):
             state["robots"] = None
             raise SourceError("Site rules require review before further polling", 86400)
@@ -250,6 +271,7 @@ def poll(now, state, persist, session, send):
 
 
 def tick(now, path=STATE, send=notify):
+    """Run a check if one is due and record when the next one may start."""
     if not 9 <= now.hour < 17:
         return
     state = json.loads(path.read_text()) if path.exists() else {}
@@ -269,13 +291,14 @@ def tick(now, path=STATE, send=notify):
     except (requests.RequestException, SourceError) as exc:
         failures = min(6, state.get("failures", 0) + 1)
         state["failures"] = failures
+        # 15 minutes, doubling up to 8 hours, or longer if the site asked for it.
         delay = max(900 * 2 ** (failures - 1), getattr(exc, "minimum", 0))
         state["next"] = now.timestamp() + delay
         logging.warning("Calendar check paused for %s seconds: %s", delay,
                         str(exc) if isinstance(exc, SourceError) else type(exc).__name__)
     else:
         state["failures"] = 0
-        state["last_ok"] = now.timestamp()
+        state["last_ok"] = now.timestamp()  # for external monitoring, see DESIGN.md
         logging.info("Calendar check complete; next eligible slot in %d minutes", interval)
     finally:
         persist()
