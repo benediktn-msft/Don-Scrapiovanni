@@ -1,17 +1,11 @@
-# Ignore build and IDE files
-**/*/bin
-**/*/.vscode
-/**/.idea/*
-/**/.vscode/*
-**/*/local.settings.json
-
 .env
-*.zip
-.pytest_cache
-__pycache__
-*.pyc
-.venv
-venv
-env
-ENV
+state.json
+state.tmp
+run.lock
 *.log
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+.idea/
+.vscode/
