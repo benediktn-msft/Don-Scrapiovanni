@@ -5,7 +5,7 @@ Sends a Telegram message when the public calendar of the [Wiener Staatsoper](htt
 ## What it does
 
 - Checks today's performances every 5 to 15 minutes between 09:00 and 17:00 Vienna time.
-- Checks tomorrow's performances from 10:00 until each one has a clear answer, at most once an hour.
+- Checks tomorrow's performances from 09:00, so you know before the sale for the next day opens at 10:00. If nothing is available by then, it looks once more after 10:00.
 - Lists the available seat categories with prices and links to the ticket shop.
 - Alerts once per performance, and again if it sells out and tickets come back.
 - Can notify several people, each through their own bot.

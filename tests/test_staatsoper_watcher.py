@@ -119,9 +119,48 @@ def test_date_scope_and_calendar_reuse(monkeypatch):
     urls = [call.args[0] for call in session.get.call_args_list]
     assert urls.count(w.calendar_url(today)) == urls.count(w.calendar_url(tomorrow)) == 1
     assert urls.count(w.SITE + f"/_ticket-infos/{today}.html") == 3
-    assert urls.count(w.SITE + f"/_ticket-infos/{tomorrow}.html") == 1
+    assert urls.count(w.SITE + f"/_ticket-infos/{tomorrow}.html") == 3  # 09:00, 09:59, final at 10:00
     assert urls.count(w.SITE + "/robots.txt") == 1
     send.assert_not_called()
+
+
+def test_tomorrow_is_announced_before_the_sale_opens(monkeypatch):
+    today, tomorrow = clock(9).date(), clock(9, day=9).date()
+    answers = {"value": None}
+    monkeypatch.setattr(w, "TARGETS", {"1": ("token", "chat")})
+    monkeypatch.setattr(w, "get", lambda session, url, now: Mock(text="User-agent: *\nAllow: /\n", content=url))
+    monkeypatch.setattr(w, "calendar_events", lambda body, day: [] if day == today else [
+        dict(id="7", title="Onegin", start=clock(19, day=9).isoformat(), path="/_ticket-infos/7.html")])
+    monkeypatch.setattr(w, "inventory", lambda body, event_id: answers["value"])
+    send, state = Mock(return_value=True), {}
+
+    def check(hour, minute=0):
+        w.poll(clock(hour, minute), state, lambda: None, Mock(), send)
+
+    check(9)
+    assert not state["tomorrow_done"]  # sold out at 09:00 is not final yet
+    answers["value"] = ("https://tickets.wiener-staatsoper.at/webshop/x", ["Kategorie 9 (19 €)"])
+    check(9, 20)
+    assert send.call_count == 1 and state["tomorrow_done"]  # known 40 minutes before the sale
+    check(10, 5)
+    assert send.call_count == 1  # and not announced twice
+
+
+def test_unclear_tomorrow_page_is_retried_hourly_after_the_sale_opens(monkeypatch):
+    calls = []
+    monkeypatch.setattr(w, "TARGETS", {"1": ("token", "chat")})
+    monkeypatch.setattr(w, "get", lambda session, url, now: Mock(text="User-agent: *\nAllow: /\n", content=url))
+    monkeypatch.setattr(w, "calendar_events", lambda body, day: [] if day.day == 8 else [
+        dict(id="7", title="Onegin", start=clock(19, day=9).isoformat(), path="/_ticket-infos/7.html")])
+
+    def unclear(body, event_id):
+        calls.append(event_id)
+        raise w.NoSeats("no seats")
+    monkeypatch.setattr(w, "inventory", unclear)
+    state = {}
+    for hour, minute in ((9, 0), (9, 15), (10, 5), (10, 20), (11, 4), (11, 5)):
+        w.poll(clock(hour, minute), state, lambda: None, Mock(), Mock())
+    assert len(calls) == 4 and not state["tomorrow_done"]  # 09:00, 09:15, 10:05, 11:05
 
 
 def test_active_button_without_seats_is_understood():

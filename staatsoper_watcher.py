@@ -29,6 +29,7 @@ SITE = "https://www.wiener-staatsoper.at"
 SHOP = "tickets.wiener-staatsoper.at"  # only linked to, never requested
 AGENT = "StaatsoperTicketWatcher"
 MONTHS = "januar februar maerz april mai juni juli august september oktober november dezember".split()
+SALE_HOUR = 10  # sale for the next day's performance opens; people should know before that
 STATE = Path(os.environ.get("STATE_FILE") or Path(__file__).with_name("state.json"))
 
 
@@ -207,7 +208,11 @@ def update_alert(event, result, state, persist, send):
 
 
 def poll(now, state, persist, session, send):
-    """One check: today every time, tomorrow until each performance got a clear answer."""
+    """One check: today every time, tomorrow until it is settled.
+
+    Before SALE_HOUR tomorrow is part of every check, so the alert arrives ahead of the sale.
+    "Sold out" is only final after SALE_HOUR, because tickets may still be added until then.
+    """
     today = now.date()
     daykey = today.isoformat()
     if state.get("day") != daykey:
@@ -230,8 +235,7 @@ def poll(now, state, persist, session, send):
 
     tomorrow = today + timedelta(days=1)
     days = [today]
-    if (now.hour >= 10 and not state["tomorrow_done"]
-            and now.timestamp() >= state["tomorrow_retry"]):
+    if not state["tomorrow_done"] and now.timestamp() >= state["tomorrow_retry"]:
         days.append(tomorrow)
     pages = {}
     for day in days:
@@ -266,8 +270,10 @@ def poll(now, state, persist, session, send):
                 continue
             complete = update_alert(event, result, state, persist, send) and complete
         if day == tomorrow:
-            state["tomorrow_done"] = complete
-            state["tomorrow_retry"] = now.timestamp() + 3600
+            sale_open = now.hour >= SALE_HOUR
+            alerted = all(f"{key}:{event['id']}" in state["receipts"] for event in state["catalog"][key])
+            state["tomorrow_done"] = complete and (sale_open or alerted)
+            state["tomorrow_retry"] = now.timestamp() + 3600 if sale_open else 0
 
 
 def tick(now, path=STATE, send=notify):

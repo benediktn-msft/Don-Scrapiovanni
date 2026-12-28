@@ -22,9 +22,10 @@ Everything it needs to remember is in one JSON file. That makes restarts harmles
 | What | When | Why |
 | --- | --- | --- |
 | Today | every 5 to 15 minutes, 09:00 to 17:00 | Returned tickets can appear at any time and go quickly |
-| Tomorrow | from 10:00, until every performance has a clear answer, at most hourly | One early notice is enough |
+| Tomorrow, before 10:00 | with every check from 09:00, until an alert has been sent | Sale for the next day opens at 10:00, so the alert has to arrive before that |
+| Tomorrow, after 10:00 | until every performance has a clear answer, at most hourly | "Sold out" at 09:00 is not final, tickets may still be added |
 
-The interval is random, so requests don't arrive in a fixed rhythm. The month page is read once per day and date, and after that only the small status page of each performance is requested.
+The interval is random, so requests don't arrive in a fixed rhythm. The opening time is `SALE_HOUR` in the script. The month page is read at most once per date each day, and after that only the small status page of each performance is requested.
 
 ## Being a polite visitor
 
