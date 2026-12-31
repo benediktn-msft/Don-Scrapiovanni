@@ -13,7 +13,7 @@ The trade-off is that the calendar is less detailed than the shop. It shows cate
 
 ## A small script instead of a service
 
-Earlier versions ran on Azure Functions with a storage emulator, only to start one function on a timer. Now it is a single script that cron or a simple loop starts every minute. It exits immediately outside checking hours or while it is pausing after an error.
+Earlier versions ran on Azure Functions with a storage emulator, only to start one function on a timer. Now it is a single script that cron or a simple loop starts every minute. It exits immediately if no check is due.
 
 Everything it needs to remember is in one JSON file. That makes restarts harmless: the next allowed check is saved *before* the first request, so restarting cannot cause a burst of requests.
 
@@ -21,18 +21,18 @@ Everything it needs to remember is in one JSON file. That makes restarts harmles
 
 | What | When | Why |
 | --- | --- | --- |
-| Today | every minute, 09:00 to 17:00 | Returned tickets can appear at any time and go quickly |
+| Today | every 5 minutes, 09:00 to 17:00 | Returned tickets can appear at any time and go quickly |
 | Tomorrow, before 10:00 | with every check from 09:00, until an alert has been sent | Sale for the next day opens at 10:00, so the alert has to arrive before that |
 | Tomorrow, after 10:00 | until every performance has a clear answer, at most hourly | "Sold out" at 09:00 is not final, tickets may still be added |
-| Tomorrow, after an alert | every minute, until it is sold out | The alert already sent is kept correct |
+| Tomorrow, after an alert | every 5 minutes, until it is sold out | The alert already sent is kept correct |
 
-"After 10:00" means a page *built* after 10:00, because an older one says nothing about the sale. The opening time is `SALE_HOUR` in the script, the interval is `INTERVAL`. The month page is read at most once per date each day, and after that only the small status page of each performance is requested.
+"After 10:00" means a page *built* after 10:00, because an older one says nothing about the sale. The opening time is `SALE_HOUR` in the script, the rhythm is `INTERVAL` and `OFFSET`. The month page is read at most once per date each day, and after that only the small status page of each performance is requested.
 
-### Why every minute
+### Why every 5 minutes, at :02 and :07
 
-Measured on 31 December 2026: the website rebuilt its status pages 8 times in 35 minutes, 3:49 to 5:59 minutes apart. Seven rebuilds came 7 to 23 seconds after a five-minute mark (10:50, 10:55, ...), one came early at 10:59:12. The CDN may serve the previous copy for up to 60 more seconds. `Last-Modified` moves with every rebuild, even if the content is the same.
+Measured on 31 December 2026: the website rebuilt its status pages 9 times in 45 minutes. Eight rebuilds came 7 to 23 seconds after a five-minute mark (10:50, 10:55, ...), one came early at 10:59:12, and one mark was skipped. The CDN may serve the previous copy for up to 60 more seconds. `Last-Modified` moves with every rebuild, even if the content is the same.
 
-With the earlier random interval of 5 to 15 minutes, most of the delay was the watcher's own. A single check after each five-minute mark would often hit the old cached copy, and would miss a rebuild that is early or late by several minutes. Asking every minute covers both, so an alert follows about 1 minute after a rebuild, roughly 2 at worst. Asking more often would gain little because of the cache.
+So there is nothing new to see between two rebuilds, and asking more often would only add load and the risk of being blocked. The script checks once per rebuild, about 2 minutes after each five-minute mark (10:02, 10:07, ...). By then the new version has passed the CDN cache. An alert normally follows about 2 minutes after a rebuild. If a rebuild is late, the next check finds it 5 minutes later. The earlier random interval of 5 to 15 minutes ignored this rhythm, and most of the delay was the watcher's own.
 
 To keep this cheap, requests carry `If-Modified-Since`. An unchanged page is answered with an empty 304. The CDN's servers can briefly hold different versions, so a page older than the last one seen is ignored. Otherwise an outdated "sold out" could reset an alert and trigger a second one.
 

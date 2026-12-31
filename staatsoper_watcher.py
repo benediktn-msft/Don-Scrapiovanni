@@ -1,6 +1,7 @@
 """Telegram alerts for tickets listed in the public Wiener Staatsoper calendar.
 
-Run once per minute, 09:00-16:59 Vienna time; after errors the script itself skips runs.
+Run once per minute; the script itself decides when a check is due (every 5 minutes, shortly
+after the site rebuilds its pages, 09:00-16:59 Vienna time, less often after errors).
 It reads public calendar pages only and never automates the ticket shop.
 
 Flow: main() takes a lock, tick() decides whether a check is due, poll() reads the calendar,
@@ -28,7 +29,8 @@ SITE = "https://www.wiener-staatsoper.at"
 SHOP = "tickets.wiener-staatsoper.at"  # only linked to, never requested
 AGENT = "StaatsoperTicketWatcher"
 MONTHS = "januar februar maerz april mai juni juli august september oktober november dezember".split()
-INTERVAL = 60  # seconds between checks; the site rebuilds its pages about every 5 minutes, see DESIGN.md
+INTERVAL = 300  # seconds between checks; the site rebuilds its pages about every 5 minutes, see DESIGN.md
+OFFSET = 120  # check at :02, :07, :12, ..., when a rebuild at :00, :05, :10 has passed the CDN cache
 RECENT = timedelta(minutes=15)  # how long a page's Last-Modified is trusted for comparisons
 SALE_HOUR = 10  # sale for the next day's performance opens; people should know before that
 STATE = Path(os.environ.get("STATE_FILE") or Path(__file__).with_name("state.json"))
@@ -392,9 +394,8 @@ def tick(now, path=STATE, send=notify, edit=amend):
         return
     persist = lambda: save(state, path)
     # Reserve the slot before any I/O, so a worker restart does not burst requests.
-    # The host fires on minute boundaries, but its subsecond offset can vary.
-    slot = now.replace(second=0, microsecond=0).timestamp()
-    state["next"] = slot + INTERVAL
+    # Counting from the clock and not from this run keeps the rhythm after a pause or a late start.
+    state["next"] = ((now.timestamp() - OFFSET) // INTERVAL + 1) * INTERVAL + OFFSET
     persist()
     try:
         with requests.Session() as session:

@@ -4,7 +4,7 @@ Sends a Telegram message when the public calendar of the [Wiener Staatsoper](htt
 
 ## What it does
 
-- Checks today's performances every minute between 09:00 and 17:00 Vienna time. The website itself updates its pages only about every 5 minutes.
+- Checks today's performances every 5 minutes between 09:00 and 17:00 Vienna time, shortly after the website updates its pages.
 - Checks tomorrow's performances from 09:00, so you know before the sale for the next day opens at 10:00. If nothing is available by then, it looks once more after 10:00.
 - Lists the available seat categories with prices and links to the ticket shop.
 - Alerts once per performance, and again if it sells out and tickets come back.
@@ -53,7 +53,7 @@ Requires Python 3.9 or newer.
 pip install -r requirements.txt
 ```
 
-Run it every minute. Outside checking hours and during a pause after errors, the script exits immediately:
+Run it every minute. If no check is due, the script exits immediately:
 
 ```
 * * * * * /path/to/Don-Scrapiovanni/run.sh >> /path/to/Don-Scrapiovanni/watcher.log 2>&1

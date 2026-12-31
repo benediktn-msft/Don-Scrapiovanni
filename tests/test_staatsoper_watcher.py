@@ -74,8 +74,18 @@ def test_cadence_and_window(tmp_path, monkeypatch, month):
     monkeypatch.setattr(w, "poll", lambda now, *args: times.append(now))
     for minute in range(24 * 60):
         w.tick(clock(0, month=month) + timedelta(minutes=minute), path)
-    assert times[0] == clock(9, month=month) and times[-1] == clock(16, 59, month=month)
-    assert len(times) == 8 * 60  # every minute, no gaps
+    assert times[0] == clock(9, month=month) and times[-1] == clock(16, 57, month=month)
+    assert all(time.minute % 5 == 2 for time in times[1:])  # shortly after each rebuild of the site
+    assert len(times) == 1 + 8 * 12  # every 5 minutes, no gaps
+
+
+def test_late_start_keeps_the_rhythm(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    times = []
+    monkeypatch.setattr(w, "poll", lambda now, *args: times.append(now))
+    for minute in (0, 4, 6, 7, 8, 11, 12):  # the run at 12:02 never happened
+        w.tick(clock(12, minute), path)
+    assert [time.minute for time in times] == [0, 4, 7, 12]
 
 
 def test_rate_limit_survives_restart(tmp_path, monkeypatch):
