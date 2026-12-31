@@ -1,10 +1,10 @@
 """Telegram alerts for tickets listed in the public Wiener Staatsoper calendar.
 
-Run once per minute; the script itself decides when a check is due (every 5-15 minutes,
-09:00-16:59 Vienna time). It reads public calendar pages only and never automates the ticket shop.
+Run once per minute, 09:00-16:59 Vienna time; after errors the script itself skips runs.
+It reads public calendar pages only and never automates the ticket shop.
 
 Flow: main() takes a lock, tick() decides whether a check is due, poll() reads the calendar,
-inventory() interprets one performance, update_alert() sends what is new.
+inventory() interprets one performance, update_alert() sends or corrects the message.
 The reasons behind the design are in DESIGN.md.
 """
 import fcntl
@@ -12,7 +12,6 @@ import html
 import json
 import logging
 import os
-import random
 import re
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -29,6 +28,8 @@ SITE = "https://www.wiener-staatsoper.at"
 SHOP = "tickets.wiener-staatsoper.at"  # only linked to, never requested
 AGENT = "StaatsoperTicketWatcher"
 MONTHS = "januar februar maerz april mai juni juli august september oktober november dezember".split()
+INTERVAL = 60  # seconds between checks; the site rebuilds its pages about every 5 minutes, see DESIGN.md
+RECENT = timedelta(minutes=15)  # how long a page's Last-Modified is trusted for comparisons
 SALE_HOUR = 10  # sale for the next day's performance opens; people should know before that
 STATE = Path(os.environ.get("STATE_FILE") or Path(__file__).with_name("state.json"))
 
@@ -151,10 +152,22 @@ def retry_after(value, now):
         return 0
 
 
-def get(session, url, now):
-    """Fetch one page. A refusal is respected with a long pause, never worked around."""
-    r = session.get(url, timeout=(5, 20), allow_redirects=False)
-    if r.status_code != 200 or r.headers.get("cf-mitigated") == "challenge":
+def modified(value):
+    """Last-Modified in Vienna time, or None if the header is missing or unreadable."""
+    try:
+        return parsedate_to_datetime(value).astimezone(TZ)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def get(session, url, now, since=None):
+    """Fetch one page; with since, an unchanged page comes back as an empty 304.
+
+    A refusal is respected with a long pause, never worked around.
+    """
+    headers = {"If-Modified-Since": since} if since else {}
+    r = session.get(url, headers=headers, timeout=(5, 20), allow_redirects=False)
+    if r.status_code not in ((200, 304) if since else (200,)) or r.headers.get("cf-mitigated") == "challenge":
         floor = {401: 86400, 403: 86400, 429: 3600}.get(r.status_code, 0)
         if r.headers.get("cf-mitigated") == "challenge":
             floor = 86400
@@ -170,54 +183,123 @@ def save(state, path):
     tmp.replace(path)
 
 
-def notify(name, message):
-    """True only if Telegram confirms the message. Errors are logged without the token."""
+def telegram(name, method, payload):
+    """(HTTP status, result) of one Bot API call; result is None unless Telegram confirms it."""
     token, chat = TARGETS[name]
     try:
-        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                          json={"chat_id": chat, "text": message, "parse_mode": "HTML",
-                                "disable_web_page_preview": True}, timeout=(5, 10))
-        if r.ok and r.json().get("ok") is True:
-            return True
-        logging.error("Telegram rejected message for recipient %s (HTTP %d)", name, r.status_code)
-    except (requests.RequestException, ValueError) as exc:
+        r = requests.post(f"https://api.telegram.org/bot{token}/{method}",
+                          json={"chat_id": chat, "parse_mode": "HTML", "disable_web_page_preview": True,
+                                **payload}, timeout=(5, 10))
+        body = r.json()
+        if r.ok and body.get("ok") is True:
+            return r.status_code, body.get("result") or {}
+        logging.error("Telegram refused %s for recipient %s (HTTP %d)", method, name, r.status_code)
+        return r.status_code, None
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        # Only the type, because the text can contain the token.
         logging.error("Telegram error for recipient %s: %s", name, type(exc).__name__)
-    return False
+        return 0, None
 
 
-def update_alert(event, result, state, persist, send):
-    """Alert each recipient once per performance; a sell-out resets this, so returned tickets alert again."""
-    key = event["start"][:10] + ":" + event["id"]
-    receipts = state["receipts"]
-    if result is None:
-        if receipts.pop(key, None) is not None:
-            persist()
-        return True
+def notify(name, message):
+    """Send an alert. Returns the message ID (True if Telegram gave none), or None if not confirmed."""
+    result = telegram(name, "sendMessage", {"text": message})[1]
+    return None if result is None else result.get("message_id") or True
+
+
+def amend(name, message_id, message):
+    """Replace the text of an earlier alert, which causes no notification. False = worth another try."""
+    status, result = telegram(name, "editMessageText", {"message_id": message_id, "text": message})
+    return result is not None or status in {400, 403}  # refused for good, e.g. message deleted
+
+
+def clock(stamp, now):
+    return f"{stamp:%H:%M}" if stamp.date() == now.date() else f"{stamp:%d.%m., %H:%M}"
+
+
+def alert_text(event, result, stamp, now):
     url, categories = result
     start = datetime.fromisoformat(event["start"])
-    message = (f"🎫 <b>{html.escape(event['title'])}</b> · {start:%d.%m.%Y, %H:%M}\n"
-               f"Öffentlicher Kalender: {html.escape(', '.join(categories))}\n"
-               f'<a href="{html.escape(url, quote=True)}">Zum Ticketshop</a>')
+    lines = [f"🎫 <b>{html.escape(event['title'])}</b> · {start:%d.%m.%Y, %H:%M}",
+             f"Öffentlicher Kalender: {html.escape(', '.join(categories))}"]
+    if stamp:
+        lines.append(f"Kalenderstand: {clock(stamp, now)} Uhr")
+    if start.date() > now.date() and now.hour < SALE_HOUR:
+        lines.append(f"⏰ Verkauf startet erst um {SALE_HOUR}:00 Uhr")
+    lines.append(f'<a href="{html.escape(url, quote=True)}">Zum Ticketshop</a>')
+    return "\n".join(lines)
+
+
+def correct(key, state, persist, edit, sold, change, names=None):
+    """Edit the alerts for one performance whose text no longer matches. True if none is left to retry."""
+    clean = True
+    for name, sent in state["messages"].get(key, {}).items():
+        if name not in TARGETS or sent["sold"] == sold or (names is not None and name not in names):
+            continue
+        message = change(sent["text"])
+        if edit(name, sent["id"], message):
+            sent["sold"] = sold
+            if not sold:
+                sent["text"] = message  # the version a later "sold out" line is put in front of
+            persist()
+            logging.info("Alert of recipient %s for %s now says %s", name, key, "sold out" if sold else "available")
+        else:
+            clean = False
+    return clean
+
+
+def update_alert(event, result, stamp, now, state, persist, send, edit, may_send=True):
+    """Bring the messages for one performance in line with its page. True if nothing is left to do.
+
+    result is None for "sold out", NoSeats for "button active but nothing left", otherwise the
+    inventory. Each recipient is alerted once; only a clear "sold out" resets that, so returned
+    tickets alert again. Everything else is a silent edit of the message already sent.
+    """
+    key = event["start"][:10] + ":" + event["id"]
+    receipts = state["receipts"]
+    if result is None or result is NoSeats:
+        if result is None and receipts.pop(key, None) is not None:
+            persist()
+            logging.info("Sold out again: %s", key)
+        note = f"❌ Wieder ausverkauft, Stand {clock(stamp or now, now)}\n"
+        return correct(key, state, persist, edit, True, lambda text: note + text)
+    message = alert_text(event, result, stamp, now)
+    clean = True
+    if receipts.get(key):  # "nothing left" was followed by seats again, without a clear "sold out"
+        clean = correct(key, state, persist, edit, False, lambda text: message, receipts[key])
+    if not may_send:
+        return clean
     delivered = receipts.setdefault(key, [])
     for name in TARGETS:
-        if name not in delivered and send(name, message):
+        if name in delivered:
+            continue
+        receipt = send(name, message)
+        if receipt:
             delivered.append(name)
+            messages = state["messages"].setdefault(key, {})
+            messages.pop(name, None)
+            if receipt is not True:
+                messages[name] = {"id": receipt, "text": message, "sold": False}
             persist()  # right after each message, so a failure for one person repeats nothing for the others
             logging.info("Availability sent to recipient %s for %s", name, key)
-    return all(name in delivered for name in TARGETS)
+    return clean and all(name in delivered for name in TARGETS)
 
 
-def poll(now, state, persist, session, send):
+def poll(now, state, persist, session, send, edit):
     """One check: today every time, tomorrow until it is settled.
 
     Before SALE_HOUR tomorrow is part of every check, so the alert arrives ahead of the sale.
-    "Sold out" is only final after SALE_HOUR, because tickets may still be added until then.
+    "Sold out" is only final on a page built after SALE_HOUR, because tickets may still be added
+    until then. Once tomorrow is settled, it is only read to keep the alert already sent correct.
     """
     today = now.date()
     daykey = today.isoformat()
     if state.get("day") != daykey:
-        state.update(day=daykey, catalog={}, tomorrow_done=False, tomorrow_retry=0, robots=None)
-        state["receipts"] = {k: v for k, v in state.get("receipts", {}).items() if k[:10] >= daykey}
+        state.update(day=daykey, catalog={}, tomorrow_done=False, tomorrow_retry=0, robots=None, pages={})
+        for field in ("receipts", "messages"):
+            state[field] = {k: v for k, v in state.get(field, {}).items() if k[:10] >= daykey}
+    state.setdefault("pages", {})  # state files from older versions lack these two
+    state.setdefault("messages", {})
     if state["robots"] is None:
         r = get(session, SITE + "/robots.txt", now)
         if "user-agent:" not in r.text.lower():
@@ -226,57 +308,82 @@ def poll(now, state, persist, session, send):
     policy = RobotFileParser()
     policy.parse(state["robots"].splitlines())
 
-    def public(url):
+    def public(url, since=None):
         # A crawl delay or request rate would need a new schedule, so stop and let a human look.
         if not policy.can_fetch(AGENT, url) or policy.crawl_delay(AGENT) or policy.request_rate(AGENT):
             state["robots"] = None
             raise SourceError("Site rules require review before further polling", 86400)
-        return get(session, url, now).content
+        return get(session, url, now, since)
 
     tomorrow = today + timedelta(days=1)
-    days = [today]
-    if not state["tomorrow_done"] and now.timestamp() >= state["tomorrow_retry"]:
-        days.append(tomorrow)
+    due = not state["tomorrow_done"] and now.timestamp() >= state["tomorrow_retry"]
+    follow = {k for k, sent in state["messages"].items() if k.startswith(tomorrow.isoformat())
+              and (k in state["receipts"] or any(name in TARGETS and not m["sold"] for name, m in sent.items()))}
+    days = [today, tomorrow] if due or follow else [today]
     pages = {}
     for day in days:
         key = day.isoformat()
         if key not in state["catalog"]:
             url = calendar_url(day)
             if url not in pages:
-                pages[url] = public(url)
+                pages[url] = public(url).content
             state["catalog"][key] = calendar_events(pages[url], day)
-        complete = True
+        complete, oldest = True, now
         for event in state["catalog"][key]:
-            if datetime.fromisoformat(event["start"]) <= now:
+            page = f"{key}:{event['id']}"
+            if datetime.fromisoformat(event["start"]) <= now or (day == tomorrow and not due and page not in follow):
                 continue
+            # What the last readable version said: its Last-Modified, and whether it settled the matter.
+            # settled is None if that version has to be read again, e.g. because a message failed.
+            known, settled = state["pages"].get(page, (None, None))
+            before = modified(known)
+            if not before or now - before > RECENT:
+                known = before = None
             try:
-                body = public(SITE + event["path"])
+                response = public(SITE + event["path"], known if settled is not None else None)
             except SourceError:
                 # The published fragment URL can change. Rediscover it after the cooldown.
                 state["catalog"].pop(key)
                 raise
-            try:
-                result = inventory(body, event["id"])
-                state["unclear_since"] = None
-            except SourceError as exc:
-                logging.warning("%s; leaving prior availability unchanged", exc)
-                if isinstance(exc, NoSeats):
+            header = response.headers.get("Last-Modified")
+            stamp = modified(header)
+            # The CDN's servers can briefly hold different versions; going back in time would look like a change.
+            if response.status_code == 304 or (before and stamp and stamp < before):
+                oldest = min(oldest, before)
+                complete = complete and settled is True
+                if settled is not None:
                     state["unclear_since"] = None
-                else:  # the page no longer looks as expected
-                    state["unclear_since"] = state.get("unclear_since") or now.timestamp()
-                    state["unclear_at"] = now.timestamp()
+                continue
+            oldest = min(oldest, stamp or now)
+            try:
+                result = inventory(response.content, event["id"])
+            except NoSeats as exc:
+                logging.warning("%s; leaving prior availability unchanged", exc)
+                result = NoSeats
+            except SourceError as exc:  # the page no longer looks as expected
+                logging.warning("%s; leaving prior availability unchanged", exc)
+                state["unclear_since"] = state.get("unclear_since") or now.timestamp()
+                state["unclear_at"] = now.timestamp()
                 # Retry the day-ahead pass later rather than classifying unknown as empty.
+                state["pages"][page] = (header, None)
                 complete = False
                 continue
-            complete = update_alert(event, result, state, persist, send) and complete
+            state["unclear_since"] = None
+            clean = update_alert(event, result, stamp, now, state, persist, send, edit, day == today or due)
+            settled = result is not NoSeats if clean else None
+            state["pages"][page] = (header, settled)
+            complete = complete and settled is True
         if day == tomorrow:
-            sale_open = now.hour >= SALE_HOUR
+            sale_open = oldest >= now.replace(hour=SALE_HOUR, minute=0, second=0, microsecond=0)
             alerted = all(f"{key}:{event['id']}" in state["receipts"] for event in state["catalog"][key])
-            state["tomorrow_done"] = complete and (sale_open or alerted)
-            state["tomorrow_retry"] = now.timestamp() + 3600 if sale_open else 0
+            if due:
+                state["tomorrow_done"] = complete and (sale_open or alerted)
+                state["tomorrow_retry"] = now.timestamp() + 3600 if sale_open else 0
+            elif not sale_open and not alerted:
+                state["tomorrow_done"] = False  # sold out again before the sale even opened: not final
 
 
-def tick(now, path=STATE, send=notify):
+def tick(now, path=STATE, send=notify, edit=amend):
     """Run a check if one is due and record when the next one may start."""
     if not 9 <= now.hour < 17:
         return
@@ -285,15 +392,14 @@ def tick(now, path=STATE, send=notify):
         return
     persist = lambda: save(state, path)
     # Reserve the slot before any I/O, so a worker restart does not burst requests.
-    interval = random.randint(5, 15)
     # The host fires on minute boundaries, but its subsecond offset can vary.
     slot = now.replace(second=0, microsecond=0).timestamp()
-    state["next"] = slot + interval * 60
+    state["next"] = slot + INTERVAL
     persist()
     try:
         with requests.Session() as session:
             session.headers["User-Agent"] = AGENT + "/1.0 (personal availability alerts)"
-            poll(now, state, persist, session, send)
+            poll(now, state, persist, session, send, edit)
     except (requests.RequestException, SourceError) as exc:
         failures = min(6, state.get("failures", 0) + 1)
         state["failures"] = failures
@@ -305,7 +411,8 @@ def tick(now, path=STATE, send=notify):
     else:
         state["failures"] = 0
         state["last_ok"] = now.timestamp()  # for external monitoring, see DESIGN.md
-        logging.info("Calendar check complete; next eligible slot in %d minutes", interval)
+        built = [stamp for stamp in (modified(known) for known, _ in state.get("pages", {}).values()) if stamp]
+        logging.info("Calendar check complete; newest page from %s", f"{max(built):%H:%M:%S}" if built else "unknown")
     finally:
         persist()
 

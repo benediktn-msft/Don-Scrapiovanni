@@ -13,7 +13,7 @@ The trade-off is that the calendar is less detailed than the shop. It shows cate
 
 ## A small script instead of a service
 
-Earlier versions ran on Azure Functions with a storage emulator, only to start one function on a timer. Now it is a single script that cron or a simple loop starts every minute. It exits immediately if no check is due.
+Earlier versions ran on Azure Functions with a storage emulator, only to start one function on a timer. Now it is a single script that cron or a simple loop starts every minute. It exits immediately outside checking hours or while it is pausing after an error.
 
 Everything it needs to remember is in one JSON file. That makes restarts harmless: the next allowed check is saved *before* the first request, so restarting cannot cause a burst of requests.
 
@@ -21,11 +21,20 @@ Everything it needs to remember is in one JSON file. That makes restarts harmles
 
 | What | When | Why |
 | --- | --- | --- |
-| Today | every 5 to 15 minutes, 09:00 to 17:00 | Returned tickets can appear at any time and go quickly |
+| Today | every minute, 09:00 to 17:00 | Returned tickets can appear at any time and go quickly |
 | Tomorrow, before 10:00 | with every check from 09:00, until an alert has been sent | Sale for the next day opens at 10:00, so the alert has to arrive before that |
 | Tomorrow, after 10:00 | until every performance has a clear answer, at most hourly | "Sold out" at 09:00 is not final, tickets may still be added |
+| Tomorrow, after an alert | every minute, until it is sold out | The alert already sent is kept correct |
 
-The interval is random, so requests don't arrive in a fixed rhythm. The opening time is `SALE_HOUR` in the script. The month page is read at most once per date each day, and after that only the small status page of each performance is requested.
+"After 10:00" means a page *built* after 10:00, because an older one says nothing about the sale. The opening time is `SALE_HOUR` in the script, the interval is `INTERVAL`. The month page is read at most once per date each day, and after that only the small status page of each performance is requested.
+
+### Why every minute
+
+Measured on 31 December 2026: the website rebuilt its status pages 8 times in 35 minutes, 3:49 to 5:59 minutes apart. Seven rebuilds came 7 to 23 seconds after a five-minute mark (10:50, 10:55, ...), one came early at 10:59:12. The CDN may serve the previous copy for up to 60 more seconds. `Last-Modified` moves with every rebuild, even if the content is the same.
+
+With the earlier random interval of 5 to 15 minutes, most of the delay was the watcher's own. A single check after each five-minute mark would often hit the old cached copy, and would miss a rebuild that is early or late by several minutes. Asking every minute covers both, so an alert follows about 1 minute after a rebuild, roughly 2 at worst. Asking more often would gain little because of the cache.
+
+To keep this cheap, requests carry `If-Modified-Since`. An unchanged page is answered with an empty 304. The CDN's servers can briefly hold different versions, so a page older than the last one seen is ignored. Otherwise an outdated "sold out" could reset an alert and trigger a second one.
 
 ## Being a polite visitor
 
@@ -51,7 +60,15 @@ Two special cases:
 
 For each performance, the state file records who has already been told. It is saved after every single message, so if one person's message fails, only that one is retried. When a performance sells out, its record is deleted, so returned tickets trigger a new alert.
 
+"Every category sold out" with an active button does not delete the record, because it is less certain than a clear "sold out".
+
 If the script is killed between sending a message and saving, that message can arrive twice. A rare duplicate is better than a missed ticket.
+
+## Messages that stay true
+
+A message is read later than it is sent, so it says how old its information is: the time from `Last-Modified`. Alerts for tomorrow sent before 10:00 say that the sale has not started yet.
+
+When the tickets are gone, the message is edited and starts with "Wieder ausverkauft". Edits cause no notification. The message ID and text are kept in the state file under `messages`. A failed edit is tried again with the next check and never delays or repeats an alert. If Telegram refuses it for good, for example because the message was deleted, the script gives up on it.
 
 ## Monitoring
 
@@ -67,6 +84,7 @@ All times are Unix timestamps. A useful rule is to raise an alarm if `last_ok` i
 
 ## Limits
 
+- It can only be as fast as the website. Tickets that come and go between two rebuilds are never seen, and some are sold before the page shows them.
 - It depends on the calendar's HTML. After a redesign, `calendar_events()` and `inventory()` are the places to update.
 - It covers today and tomorrow only.
 - It needs Linux or macOS, because the lock uses `fcntl`. Docker works everywhere.
